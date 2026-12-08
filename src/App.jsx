@@ -1,19 +1,28 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import MicrophoneTest from "./components/MicrophoneTest";
 import VoiceCallTest from "./components/VoiceCallTest";
 import { sounds } from "./utils/audioEffects";
 import './App.css';
 
-const mockConversations = [
-  { id: 1, name: 'Design Collective', initials: 'DC', color: 'peach', preview: 'Maya: the new motion feels ✨', time: '2m', unread: 3, online: true, group: true },
-  { id: 2, name: 'Ava Mitchell', initials: 'AM', color: 'violet', preview: 'That sounds perfect!', time: '11m', online: true },
-  { id: 3, name: 'Build in Public', initials: 'BP', color: 'mint', preview: 'Noah shared a link', time: '28m', unread: 1, group: true },
-  { id: 4, name: 'Leo Chen', initials: 'LC', color: 'blue', preview: 'Voice message · 0:14', time: '1h', online: false },
-  { id: 5, name: 'Weekend people 🪩', initials: 'WP', color: 'pink', preview: 'You: count me in', time: '3h', group: true },
+const COMPOSER_EMOJIS = [
+  '😀', '😂', '🥰', '😎', '🤔', '🙌',
+  '👍', '👎', '🔥', '✨', '🎉', '❤️',
+  '💯', '🚀', '👀', '👏', '🙏', '😮',
+  '😢', '😅', '🤝', '💡', '⚡', '🎵',
 ];
 
-const channels = ['general', 'design-lab', 'show-and-tell', 'random'];
+const formatDayLabel = (isoDate) => {
+  if (!isoDate) return '';
+  const date = new Date(isoDate);
+  if (Number.isNaN(date.getTime())) return '';
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
+  if (date.toDateString() === today.toDateString()) return 'TODAY';
+  if (date.toDateString() === yesterday.toDateString()) return 'YESTERDAY';
+  return date.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).toUpperCase();
+};
 
 const Icon = ({ name, size = 18 }) => {
   const common = { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true };
@@ -41,7 +50,6 @@ const Icon = ({ name, size = 18 }) => {
 
 function App() {
   const [viewMode, setViewMode] = useState('workspace'); // 'workspace' | 'dms'
-  const [activeChat, setActiveChat] = useState(1);
   const [activeChannel, setActiveChannel] = useState('general');
   const [message, setMessage] = useState('');
   const [messages, setMessages] = useState([]);
@@ -49,15 +57,23 @@ function App() {
   const [realtimeStatus, setRealtimeStatus] = useState('disconnected');
   const [sseStatus, setSseStatus] = useState('disconnected');
   const [notifications, setNotifications] = useState([]);
+  const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [showNotifications, setShowNotifications] = useState(false);
   const [typingUsers, setTypingUsers] = useState([]);
   const typingTimerRef = useRef(null);
-  const [onlineUserIds, setOnlineUserIds] = useState(() => new Set());
+  const [userStatuses, setUserStatuses] = useState({});
   const [workspaces, setWorkspaces] = useState([]);
   const [activeWorkspace, setActiveWorkspace] = useState(null);
   const activeWorkspaceRef = useRef(null);
   const [channelItems, setChannelItems] = useState([]);
   const [workspaceMembers, setWorkspaceMembers] = useState([]);
   const messagesEndRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const composerRef = useRef(null);
+  const toastTimerRef = useRef(null);
+  const notificationsRef = useRef(null);
+  const headerMenuRef = useRef(null);
+  const emojiPickerRef = useRef(null);
 
   // Direct messaging state
   const [registeredUsers, setRegisteredUsers] = useState([]);
@@ -76,9 +92,14 @@ function App() {
 
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [query, setQuery] = useState('');
-  const [showDetails, setShowDetails] = useState(true);
+  const [showDetails, setShowDetails] = useState(() => window.innerWidth > 1024);
   const [callMode, setCallMode] = useState(null); // 'voice' | 'video' | null
   const [showNewChat, setShowNewChat] = useState(false);
+  const [showHeaderMenu, setShowHeaderMenu] = useState(false);
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [actionModal, setActionModal] = useState(null); // 'create-workspace' | 'join-workspace' | 'create-channel' | null
+  const [actionForm, setActionForm] = useState({ name: '', description: '', inviteCode: '' });
+  const [actionBusy, setActionBusy] = useState(false);
   const [toast, setToast] = useState('');
   const [authMode, setAuthMode] = useState('');
   const [auth, setAuth] = useState({ username: '', email: '', password: '' });
@@ -88,26 +109,57 @@ function App() {
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showMicModal, setShowMicModal] = useState(false);
-  const [userCustomStatus, setUserCustomStatus] = useState('online');
+  const [userCustomStatus, setUserCustomStatus] = useState(() => {
+    const saved = localStorage.getItem('connectcord_status');
+    return ['online', 'idle', 'dnd', 'offline'].includes(saved) ? saved : 'online';
+  });
   const profileMenuRef = useRef(null);
 
+  const updateMyStatus = (nextStatus, label) => {
+    setUserCustomStatus(nextStatus);
+    localStorage.setItem('connectcord_status', nextStatus);
+    socketRef.current?.emit('presence:update', nextStatus);
+    notify(`Status set to ${label}`);
+  };
+
   useEffect(() => {
-    if (!showProfileMenu) return;
     const handleOutsideClick = (e) => {
-      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target)) {
+      if (showProfileMenu && profileMenuRef.current && !profileMenuRef.current.contains(e.target)) {
         setShowProfileMenu(false);
+      }
+      if (showNotifications && notificationsRef.current && !notificationsRef.current.contains(e.target)) {
+        setShowNotifications(false);
+      }
+      if (showHeaderMenu && headerMenuRef.current && !headerMenuRef.current.contains(e.target)) {
+        setShowHeaderMenu(false);
+      }
+      if (showEmojiPicker && emojiPickerRef.current && !emojiPickerRef.current.contains(e.target)) {
+        setShowEmojiPicker(false);
       }
     };
     window.addEventListener('click', handleOutsideClick);
     return () => window.removeEventListener('click', handleOutsideClick);
-  }, [showProfileMenu]);
+  }, [showProfileMenu, showNotifications, showHeaderMenu, showEmojiPicker]);
 
   useEffect(() => {
     const handleKeyDown = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
       if (e.key === 'Escape') {
         setShowProfileMenu(false);
+        setShowNotifications(false);
+        setShowHeaderMenu(false);
+        setShowEmojiPicker(false);
         setShowAccountModal(false);
         setShowMicModal(false);
+        setShowNewChat(false);
+        setActionModal(null);
+        setAuthMode('');
+        setLightboxImage(null);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -119,10 +171,30 @@ function App() {
       localStorage.removeItem('token');
       localStorage.removeItem('connectcord_user');
       setUser(null);
+      setCallMode(null);
+      setViewMode('workspace');
+      setActiveWorkspace(null);
+      setActiveChannel(null);
+      setActiveDMUser(null);
+      setActiveDMChannel(null);
+      setWorkspaces([]);
+      setChannelItems([]);
+      setWorkspaceMembers([]);
+      setRegisteredUsers([]);
+      setMessages([]);
+      setNotifications([]);
+      setUnreadNotifications(0);
+      setUserStatuses({});
+      setPendingAttachment(null);
+      setQuery('');
       setShowProfileMenu(false);
+      setShowNotifications(false);
+      setShowHeaderMenu(false);
+      setShowEmojiPicker(false);
       setShowAccountModal(false);
+      setActionModal(null);
       notify('Signed out successfully.');
-      sounds.disconnect();
+      sounds.playLeaveSound();
     }
   };
 
@@ -222,11 +294,37 @@ function App() {
   }, [viewMode, activeDMChannel, channelItems, activeChannel]);
 
   const filteredUsers = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return registeredUsers;
     return registeredUsers.filter(u =>
-      u.username.toLowerCase().includes(query.toLowerCase()) ||
-      (u.email && u.email.toLowerCase().includes(query.toLowerCase()))
+      u.username.toLowerCase().includes(q) ||
+      (u.email && u.email.toLowerCase().includes(q))
     );
   }, [registeredUsers, query]);
+
+  const filteredChannels = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return channelItems;
+    return channelItems.filter(c => c.name.toLowerCase().includes(q));
+  }, [channelItems, query]);
+
+  const getUserStatus = (uid) => {
+    if (!uid) return 'offline';
+    if (user && String(uid) === String(user.id)) return userCustomStatus;
+    return userStatuses[String(uid)] || 'offline';
+  };
+
+  const getStatusLabel = (st) => {
+    if (st === 'online') return 'Online now';
+    if (st === 'idle') return 'Away';
+    if (st === 'dnd') return 'Do Not Disturb';
+    return 'Offline';
+  };
+
+  const messagesTodayCount = useMemo(() => {
+    const todayStr = new Date().toDateString();
+    return messages.filter(m => m.createdAt && new Date(m.createdAt).toDateString() === todayStr).length;
+  }, [messages]);
 
   // Restore the session by asking the backend to verify the saved token.
   useEffect(() => {
@@ -285,11 +383,13 @@ function App() {
       socketRef.current?.disconnect();
       socketRef.current = null;
       setRealtimeStatus('disconnected');
+      setUserStatuses({});
       return;
     }
 
+    const savedStatus = localStorage.getItem('connectcord_status') || 'online';
     const socket = io('http://localhost:5000', {
-      auth: { token: token() },
+      auth: { token: token(), status: savedStatus },
       reconnection: true,
       reconnectionAttempts: 8,
     });
@@ -300,6 +400,29 @@ function App() {
     socket.on('connect_error', (error) => {
       setRealtimeStatus('disconnected');
       console.warn('ConnectCord real-time connection:', error.message);
+    });
+
+    socket.on('presence:sync', (payload) => {
+      const next = {};
+      for (const entry of (payload?.users || [])) {
+        if (entry?.userId && entry.status && entry.status !== 'offline') {
+          next[String(entry.userId)] = entry.status;
+        }
+      }
+      setUserStatuses(next);
+    });
+
+    socket.on('presence:changed', (event) => {
+      if (!event?.userId) return;
+      setUserStatuses(prev => {
+        const next = { ...prev };
+        if (event.status && event.status !== 'offline') {
+          next[String(event.userId)] = event.status;
+        } else {
+          delete next[String(event.userId)];
+        }
+        return next;
+      });
     });
 
     return () => {
@@ -344,6 +467,7 @@ function App() {
                 try {
                   const item = JSON.parse(dataLine.slice(5).trim());
                   setNotifications(prev => [item, ...prev].slice(0, 20));
+                  setUnreadNotifications(prev => prev + 1);
                   notify(`${item.title}: ${item.message}`);
                   sounds.playMessagePing();
                   if (item.type === 'workspace_deleted' && item.workspaceId) {
@@ -422,6 +546,7 @@ function App() {
           initials: username.slice(0, 2).toUpperCase(),
           color: m.author?._id === user?.id ? 'orange' : 'peach',
           time: new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          createdAt: m.createdAt,
           text: m.content,
           attachments: m.attachments || [],
           mine: m.author?._id === user?.id,
@@ -450,26 +575,16 @@ function App() {
         return event.isTyping ? [...withoutUser, { userId: event.userId, username: event.username || 'Someone' }] : withoutUser;
       });
     };
-    const onPresenceChanged = (event) => {
-      setOnlineUserIds(prev => {
-        const next = new Set(prev);
-        if (event.status === 'online') next.add(String(event.userId));
-        else next.delete(String(event.userId));
-        return next;
-      });
-    };
 
     socket.on('message:new', onNewMessage);
     socket.on('message:reaction', onMessageReaction);
     socket.on('typing:changed', onTypingChanged);
-    socket.on('presence:changed', onPresenceChanged);
 
     return () => {
       socket.off('connect', joinChannel);
       socket.off('message:new', onNewMessage);
       socket.off('message:reaction', onMessageReaction);
       socket.off('typing:changed', onTypingChanged);
-      socket.off('presence:changed', onPresenceChanged);
       socket.emit('typing:stop', channel._id);
       socket.emit('channel:leave', channel._id);
       setTypingUsers([]);
@@ -489,7 +604,14 @@ function App() {
 
   // Load workspace channels
   useEffect(() => {
-    if (!activeWorkspace || !token() || viewMode !== 'workspace') return;
+    if (!activeWorkspace || !token()) {
+      if (!activeWorkspace) {
+        setChannelItems([]);
+        setWorkspaceMembers([]);
+      }
+      return;
+    }
+    if (viewMode !== 'workspace') return;
     api(`/api/workspaces/${activeWorkspace._id}`).then(data => {
       setChannelItems(data.channels || []);
       if (data.workspace?.members) setWorkspaceMembers(data.workspace.members);
@@ -502,11 +624,7 @@ function App() {
   useEffect(() => {
     const channel = currentChannel;
     if (!channel || !token()) {
-      if (!user) {
-        setMessages(mockConversations);
-      } else {
-        setMessages([]);
-      }
+      setMessages([]);
       return;
     }
     setLoadingMessages(true);
@@ -516,6 +634,7 @@ function App() {
       initials: (m.author?.username || '?').slice(0, 2).toUpperCase(),
       color: m.author?._id === user?.id ? 'orange' : 'peach',
       time: new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      createdAt: m.createdAt,
       text: m.content,
       attachments: m.attachments || [],
       mine: m.author?._id === user?.id,
@@ -571,7 +690,9 @@ function App() {
     const content = message.trim();
     const attachmentToUpload = pendingAttachment;
     setMessage('');
+    if (composerRef.current) composerRef.current.style.height = 'auto';
     setPendingAttachment(null);
+    setShowEmojiPicker(false);
     socketRef.current?.emit('typing:stop', channel._id);
 
     try {
@@ -605,56 +726,80 @@ function App() {
     }
   };
 
-  const createWorkspace = async () => {
+  const createWorkspace = () => {
     if (!user) { setAuthMode('login'); return; }
-    const name = window.prompt('Name your new workspace');
-    if (!name?.trim()) return;
-    try {
-      const data = await api('/api/workspaces', { method: 'POST', body: JSON.stringify({ name }) });
-      const workspace = data.workspace;
-      setWorkspaces(prev => [workspace, ...prev]);
-      setActiveWorkspace(workspace);
-      setActiveChannel('general');
-      setViewMode('workspace');
-      notify('Workspace created!');
-    } catch (err) { notify(err.message); }
+    setActionForm({ name: '', description: '', inviteCode: '' });
+    setActionModal('create-workspace');
   };
 
-  const joinWorkspace = async () => {
+  const joinWorkspace = () => {
     if (!user) { setAuthMode('login'); return; }
-    const inviteCode = window.prompt('Enter the workspace invite code');
-    if (!inviteCode?.trim()) return;
-    try {
-      const data = await api('/api/workspaces/join', {
-        method: 'POST', body: JSON.stringify({ inviteCode }),
-      });
-      const workspace = data.workspace;
-      setWorkspaces(prev => prev.some(item => String(item._id) === String(workspace._id))
-        ? prev : [workspace, ...prev]);
-      setActiveWorkspace(workspace);
-      setActiveChannel('general');
-      setViewMode('workspace');
-      notify(data.alreadyMember ? 'You already belong to this workspace.' : `Joined ${workspace.name}!`);
-    } catch (err) { notify(err.message); }
+    setActionForm({ name: '', description: '', inviteCode: '' });
+    setActionModal('join-workspace');
   };
 
   const shareWorkspace = () => {
     if (!activeWorkspace) { notify('Select a workspace first.'); return; }
-    const code = activeWorkspace.inviteCode;
-    if (!code) { notify('Reload the workspace list and try again.'); return; }
-    window.prompt(`Share this invite code with friends to join ${activeWorkspace.name}:`, code);
+    setShowNewChat(true);
   };
 
-  const createChannel = async () => {
+  const createChannel = () => {
+    if (!user) { setAuthMode('login'); return; }
     if (!activeWorkspace) { notify('Create a workspace first.'); return; }
-    const name = window.prompt('Channel name (letters, numbers, hyphens)');
-    if (!name?.trim()) return;
+    setActionForm({ name: '', description: '', inviteCode: '' });
+    setActionModal('create-channel');
+  };
+
+  const submitActionModal = async (e) => {
+    e.preventDefault();
+    setActionBusy(true);
     try {
-      const data = await api(`/api/workspaces/${activeWorkspace._id}/channels`, { method: 'POST', body: JSON.stringify({ name }) });
-      setChannelItems(prev => [...prev, data.channel]);
-      setActiveChannel(data.channel.name);
-      notify('Channel created!');
-    } catch (err) { notify(err.message); }
+      if (actionModal === 'create-workspace') {
+        const name = actionForm.name.trim();
+        if (!name) return;
+        const data = await api('/api/workspaces', {
+          method: 'POST',
+          body: JSON.stringify({ name, description: actionForm.description.trim() }),
+        });
+        const workspace = data.workspace;
+        setWorkspaces(prev => [workspace, ...prev]);
+        setActiveWorkspace(workspace);
+        setActiveChannel('general');
+        setViewMode('workspace');
+        setActionModal(null);
+        notify('Workspace created!');
+      } else if (actionModal === 'join-workspace') {
+        const inviteCode = actionForm.inviteCode.trim().toUpperCase();
+        if (!inviteCode) return;
+        const data = await api('/api/workspaces/join', {
+          method: 'POST',
+          body: JSON.stringify({ inviteCode }),
+        });
+        const workspace = data.workspace;
+        setWorkspaces(prev => prev.some(item => String(item._id) === String(workspace._id))
+          ? prev : [workspace, ...prev]);
+        setActiveWorkspace(workspace);
+        setActiveChannel('general');
+        setViewMode('workspace');
+        setActionModal(null);
+        notify(data.alreadyMember ? 'You already belong to this workspace.' : `Joined ${workspace.name}!`);
+      } else if (actionModal === 'create-channel') {
+        const name = actionForm.name.trim();
+        if (!name || !activeWorkspace) return;
+        const data = await api(`/api/workspaces/${activeWorkspace._id}/channels`, {
+          method: 'POST',
+          body: JSON.stringify({ name }),
+        });
+        setChannelItems(prev => [...prev, data.channel]);
+        setActiveChannel(data.channel.name);
+        setActionModal(null);
+        notify(`Channel #${data.channel.name} created!`);
+      }
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setActionBusy(false);
+    }
   };
 
   const deleteChannelById = async (channelId, channelName) => {
@@ -669,11 +814,12 @@ function App() {
     try {
       await api(`/api/workspaces/${activeWorkspace._id}/channels/${channelId}`, { method: 'DELETE' });
       notify(`Channel #${channelName} deleted.`);
-      sounds.notification();
+      sounds.playMessagePing();
       setChannelItems(prev => {
         const next = prev.filter(c => String(c._id) !== String(channelId));
         if (activeChannel === channelName) {
           setActiveChannel(next[0]?.name || null);
+          setCallMode(null);
         }
         return next;
       });
@@ -696,13 +842,19 @@ function App() {
     try {
       await api(`/api/workspaces/${workspaceId}`, { method: 'DELETE' });
       notify(`Workspace "${workspaceName}" deleted.`);
-      sounds.disconnect();
+      sounds.playLeaveSound();
       setWorkspaces(prev => {
         const next = prev.filter(w => String(w._id) !== String(workspaceId));
         if (String(activeWorkspace?._id) === String(workspaceId)) {
           const nextWs = next[0] || null;
           setActiveWorkspace(nextWs);
           setActiveChannel(nextWs ? 'general' : null);
+          setCallMode(null);
+          if (!nextWs) {
+            setChannelItems([]);
+            setWorkspaceMembers([]);
+            setMessages([]);
+          }
         }
         return next;
       });
@@ -711,7 +863,11 @@ function App() {
     }
   };
 
-  const notify = (text) => { setToast(text); window.setTimeout(() => setToast(''), 2600); };
+  const notify = (text) => {
+    setToast(text);
+    clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(''), 2800);
+  };
 
   const submitAuth = async (e) => {
     e.preventDefault(); setBusy(true);
@@ -739,15 +895,16 @@ function App() {
     ? 'DIRECT'
     : (user && activeWorkspace ? activeWorkspace.name.toUpperCase() : 'WORKSPACE');
 
-  const isTargetOnline = viewMode === 'dms' && activeDMUser
-    ? onlineUserIds.has(String(activeDMUser.id))
-    : false;
+  const targetDMStatus = viewMode === 'dms' && activeDMUser
+    ? getUserStatus(activeDMUser.id)
+    : 'offline';
 
   return (
     <main
-      className={`app-shell ${isDraggingSidebar || isDraggingDetails ? 'is-resizing' : ''}`}
+      className={`app-shell ${isDraggingSidebar || isDraggingDetails ? 'is-resizing' : ''} ${!showDetails ? 'details-hidden' : ''}`}
       style={{
-        gridTemplateColumns: `76px ${sidebarWidth}px 4px minmax(320px, 1fr) ${showDetails ? `4px ${detailsWidth}px` : '0px 0px'}`
+        '--sidebar-width': `${sidebarWidth}px`,
+        '--details-width': `${detailsWidth}px`,
       }}
     >
       {/* RAIL: Leftmost navigation (Discord home vs Workspaces) */}
@@ -757,6 +914,7 @@ function App() {
           aria-label="Direct Messages"
           title="Direct Messages & Friends"
           onClick={() => {
+            if (!user) { setAuthMode('login'); return; }
             setViewMode('dms');
             setCallMode(null);
           }}
@@ -766,7 +924,7 @@ function App() {
 
         <div className="rail-divider" />
 
-        {user ? workspaces.map((workspace, index) => (
+        {user && workspaces.map((workspace, index) => (
           <button
             key={workspace._id}
             className={`rail-server ${viewMode === 'workspace' && String(activeWorkspace?._id) === String(workspace._id) ? 'selected' : ''}`}
@@ -783,95 +941,161 @@ function App() {
             </span>
             {viewMode === 'workspace' && String(activeWorkspace?._id) === String(workspace._id) && <span className="rail-indicator" />}
           </button>
-        )) : (
-          <>
-            <button className="rail-server selected" title="Design Collective" onClick={() => setActiveChat(1)}>
-              <span className="server-monogram">dc</span>
-              <span className="rail-indicator" />
-            </button>
-            <button className="rail-server" title="Build in Public" onClick={() => setActiveChat(3)}>
-              <span className="server-monogram mint">bp</span>
-            </button>
-            <button className="rail-server" title="Weekend people" onClick={() => setActiveChat(5)}>
-              <span className="server-monogram violet">w.</span>
-            </button>
-          </>
-        )}
+        ))}
 
         <button className="rail-add" title="Create a workspace" onClick={createWorkspace}><Icon name="plus" size={21} /></button>
         <button className="rail-add" title="Join a workspace with an invite code" onClick={joinWorkspace}><Icon name="compass" size={20} /></button>
 
         <div className="rail-bottom">
-          <button
-            className="rail-add notification-rail-btn"
-            title={`Notifications (${notifications.length})`}
-            onClick={() => notify(notifications.length ? `${notifications.length} recent notification(s). Latest: ${notifications[0].title}` : 'You’re all caught up!')}
-          >
-            <Icon name="bell" size={19} />
-            {notifications.length > 0 && (
-              <span className="notification-badge">{notifications.length > 9 ? '9+' : notifications.length}</span>
+          <div className="notification-rail-wrap" ref={notificationsRef}>
+            <button
+              className={`rail-add notification-rail-btn ${showNotifications ? 'pressed' : ''}`}
+              title={`Notifications (${notifications.length})`}
+              aria-label="Notifications"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!user) { setAuthMode('login'); return; }
+                setShowProfileMenu(false);
+                setShowHeaderMenu(false);
+                setShowEmojiPicker(false);
+                setShowNotifications(v => !v);
+                setUnreadNotifications(0);
+              }}
+            >
+              <Icon name="bell" size={19} />
+              {unreadNotifications > 0 && (
+                <span className="notification-badge">{unreadNotifications > 9 ? '9+' : unreadNotifications}</span>
+              )}
+            </button>
+
+            {showNotifications && user && (
+              <div className="notifications-popover" onClick={e => e.stopPropagation()}>
+                <div className="notifications-popover-head">
+                  <span>NOTIFICATIONS</span>
+                  {notifications.length > 0 && (
+                    <button
+                      type="button"
+                      className="notifications-clear-btn"
+                      onClick={() => {
+                        setNotifications([]);
+                        setUnreadNotifications(0);
+                      }}
+                    >
+                      Clear all
+                    </button>
+                  )}
+                </div>
+                <div className="notifications-popover-list">
+                  {notifications.length === 0 ? (
+                    <p className="empty-state" style={{ margin: '12px 4px', textAlign: 'center' }}>
+                      You’re all caught up!
+                    </p>
+                  ) : (
+                    notifications.map((item, idx) => (
+                      <div key={`${item.createdAt || idx}-${idx}`} className="notification-item">
+                        <div className="notification-item-top">
+                          <strong>{item.title || 'Activity'}</strong>
+                          {item.createdAt && (
+                            <time>{new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
+                          )}
+                        </div>
+                        <p>{item.message}</p>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
             )}
-          </button>
-          <div className="avatar avatar-orange user-rail" onClick={() => setAuthMode('login')} title="Your profile">
-            {user?.username?.slice(0, 2).toUpperCase() || 'YR'}
-            <span className="presence online" />
           </div>
+
+          <button
+            type="button"
+            className="avatar avatar-orange user-rail"
+            onClick={() => (user ? setShowAccountModal(true) : setAuthMode('login'))}
+            title={user ? `${user.username} — Account details` : 'Sign in'}
+            aria-label={user ? 'Account details' : 'Sign in'}
+          >
+            {user?.username?.slice(0, 2).toUpperCase() || 'CC'}
+            <span className={`presence ${user ? (userCustomStatus === 'offline' ? '' : userCustomStatus) : ''}`} />
+          </button>
         </div>
       </aside>
 
       {/* SIDEBAR */}
       <aside className="sidebar">
         <div className="sidebar-top">
-          <div>
-            <p className="eyebrow">{viewMode === 'dms' ? 'DIRECT MESSAGES' : 'YOUR SPACE'}</p>
+          <div style={{ minWidth: 0 }}>
+            <p className="eyebrow">{viewMode === 'dms' ? 'DIRECT MESSAGES' : 'WORKSPACE'}</p>
             <button
               className="workspace-title"
+              title={viewMode === 'dms' ? 'Direct Messages' : (activeWorkspace ? `${activeWorkspace.name} — Share invite code` : 'Create a workspace')}
               onClick={() => {
+                if (!user) { setAuthMode('login'); return; }
                 if (viewMode === 'workspace') {
-                  if (workspaces.length > 1) {
-                    const idx = workspaces.findIndex(w => w._id === activeWorkspace?._id);
-                    const next = workspaces[(idx + 1) % workspaces.length];
-                    setActiveWorkspace(next);
-                    setActiveChannel('general');
-                  } else {
-                    createWorkspace();
-                  }
+                  if (activeWorkspace) setShowNewChat(true);
+                  else createWorkspace();
                 } else {
                   setViewMode('workspace');
                 }
               }}
             >
-              {viewMode === 'dms' ? 'Direct Messages' : (activeWorkspace?.name || 'Your workspace')}
+              {viewMode === 'dms' ? 'Direct Messages' : (activeWorkspace?.name || (user ? 'No workspace yet' : 'ConnectCord'))}
             </button>
           </div>
-          <button className="icon-button subtle" onClick={() => setShowNewChat(true)} aria-label="New workspace or connection" title="New workspace / connection">
+          <button
+            className="icon-button subtle"
+            onClick={() => (user ? setShowNewChat(true) : setAuthMode('login'))}
+            aria-label={user && activeWorkspace ? 'Share workspace invite code' : 'Create workspace'}
+            title={user && activeWorkspace ? 'Share workspace invite code' : 'Create or join a workspace'}
+          >
             <Icon name="plus" />
           </button>
         </div>
 
         <div className="workspace-status">
           <span className={`status-pulse ${realtimeStatus === "connected" ? "is-live" : ""}`} />
-          {realtimeStatus === "connected" ? "Live connection" : "Connecting…"}
-          <span title={sseStatus === 'connected' ? 'SSE notifications connected' : 'SSE notifications reconnecting'} style={{ fontSize: 9, color: sseStatus === 'connected' ? '#82b997' : '#8d877f' }}>
-            · SSE {sseStatus === 'connected' ? 'live' : 'offline'}
-          </span>
+          {!user ? "Signed out" : (realtimeStatus === "connected" ? "Live connection" : "Connecting…")}
+          {user && (
+            <span title={sseStatus === 'connected' ? 'SSE notifications connected' : 'SSE notifications reconnecting'} style={{ fontSize: 9, color: sseStatus === 'connected' ? '#3DF5A6' : '#7E90A8' }}>
+              · SSE {sseStatus === 'connected' ? 'live' : 'offline'}
+            </span>
+          )}
           <span className="status-spark">✳</span>
         </div>
 
         <label className="searchbox">
           <Icon name="search" size={16} />
-          <input value={query} onChange={e => setQuery(e.target.value)} placeholder={viewMode === 'dms' ? "Find people..." : "Find a conversation..."} />
-          <kbd>⌘ K</kbd>
+          <input
+            ref={searchInputRef}
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            placeholder={viewMode === 'dms' ? "Find people..." : "Search..."}
+          />
+          {query ? (
+            <button
+              type="button"
+              className="search-clear-btn"
+              onClick={() => setQuery('')}
+              aria-label="Clear search"
+              title="Clear search"
+            >
+              ×
+            </button>
+          ) : (
+            <kbd>Ctrl K</kbd>
+          )}
         </label>
 
         {viewMode === 'workspace' ? (
           <>
             <div className="sidebar-section-head">
-              <span>YOUR CHANNELS</span>
-              <button onClick={createChannel} aria-label="Add channel" title="Add channel"><Icon name="plus" size={15} /></button>
+              <span>CHANNELS</span>
+              {user && activeWorkspace && (
+                <button onClick={createChannel} aria-label="Add channel" title="Add channel"><Icon name="plus" size={15} /></button>
+              )}
             </div>
             <nav className="channel-list">
-              {(channelItems.length ? channelItems : (user ? [] : channels.map(c => ({ name: c, _id: c })))).map((channelObj) => {
+              {user && filteredChannels.map((channelObj) => {
                 const channelName = channelObj.name;
                 const isSelected = activeChannel === channelName;
                 return (
@@ -887,7 +1111,7 @@ function App() {
                       <Icon name="hash" size={16} />
                       <span>{channelName}</span>
                     </button>
-                    {user && channelItems.length > 1 && (
+                    {channelItems.length > 1 && (
                       <button
                         className="channel-delete-btn"
                         onClick={(e) => {
@@ -903,16 +1127,22 @@ function App() {
                   </div>
                 );
               })}
-              {user && !channelItems.length && <p className="empty-state">Create a workspace to add channels.</p>}
+              {!user && <p className="empty-state">Sign in to access your workspaces and channels.</p>}
+              {user && !channelItems.length && <p className="empty-state">Create or join a workspace to see channels.</p>}
+              {user && channelItems.length > 0 && filteredChannels.length === 0 && (
+                <p className="empty-state">No channels match "{query}".</p>
+              )}
             </nav>
 
             <div className="sidebar-section-head dm-heading">
               <span>DIRECT MESSAGES</span>
-              <button onClick={() => setViewMode('dms')} aria-label="View all direct messages" title="View all direct messages"><Icon name="plus" size={15} /></button>
+              {user && (
+                <button onClick={() => setViewMode('dms')} aria-label="View all direct messages" title="View all direct messages"><Icon name="plus" size={15} /></button>
+              )}
             </div>
             <div className="conversation-list">
-              {registeredUsers.slice(0, 5).map(u => {
-                const isOnline = onlineUserIds.has(String(u.id));
+              {user && filteredUsers.slice(0, 6).map(u => {
+                const status = getUserStatus(u.id);
                 const isSelected = viewMode === 'dms' && activeDMUser?.id === u.id;
                 return (
                   <button
@@ -931,15 +1161,21 @@ function App() {
                   >
                     <span className="avatar orange">
                       {u.username.slice(0, 2).toUpperCase()}
-                      <span className={`presence ${isOnline ? 'online' : ''}`} />
+                      <span className={`presence ${status === 'offline' ? '' : status}`} />
                     </span>
                     <span className="conversation-copy">
                       <span className="conversation-name">{u.username}</span>
-                      <span className="conversation-preview">{isOnline ? 'Online now' : 'Offline'}</span>
+                      <span className="conversation-preview">{getStatusLabel(status)}</span>
                     </span>
                   </button>
                 );
               })}
+              {user && registeredUsers.length === 0 && (
+                <p className="empty-state">No other registered users yet.</p>
+              )}
+              {user && registeredUsers.length > 0 && filteredUsers.length === 0 && (
+                <p className="empty-state">No people match "{query}".</p>
+              )}
             </div>
           </>
         ) : (
@@ -949,7 +1185,7 @@ function App() {
             </div>
             <div className="conversation-list">
               {filteredUsers.map(u => {
-                const isOnline = onlineUserIds.has(String(u.id));
+                const status = getUserStatus(u.id);
                 const isSelected = activeDMUser?.id === u.id;
                 return (
                   <button
@@ -967,17 +1203,20 @@ function App() {
                   >
                     <span className="avatar orange">
                       {u.username.slice(0, 2).toUpperCase()}
-                      <span className={`presence ${isOnline ? 'online' : ''}`} />
+                      <span className={`presence ${status === 'offline' ? '' : status}`} />
                     </span>
                     <span className="conversation-copy">
                       <span className="conversation-name">@{u.username}</span>
-                      <span className="conversation-preview">{isOnline ? 'Online now' : 'Offline'}</span>
+                      <span className="conversation-preview">{getStatusLabel(status)}</span>
                     </span>
                   </button>
                 );
               })}
               {registeredUsers.length === 0 && (
-                <p className="empty-state">No other users found yet. Invite a friend with your invite code!</p>
+                <p className="empty-state">No other users found yet. Invite a friend to join ConnectCord!</p>
+              )}
+              {registeredUsers.length > 0 && filteredUsers.length === 0 && (
+                <p className="empty-state">No people match "{query}".</p>
               )}
             </div>
           </>
@@ -989,8 +1228,8 @@ function App() {
             <div className="profile-popover-menu" ref={profileMenuRef} onClick={e => e.stopPropagation()}>
               <div className="profile-popover-header">
                 <div className="avatar avatar-orange popover-avatar">
-                  {user.username?.slice(0, 2).toUpperCase() || 'YR'}
-                  <span className={`presence ${userCustomStatus === 'offline' ? '' : userCustomStatus === 'idle' ? 'idle' : userCustomStatus === 'dnd' ? 'dnd' : 'online'}`} />
+                  {user.username?.slice(0, 2).toUpperCase() || 'CC'}
+                  <span className={`presence ${userCustomStatus === 'offline' ? '' : userCustomStatus}`} />
                 </div>
                 <div className="popover-user-info">
                   <strong className="popover-username">{user.username}</strong>
@@ -1006,28 +1245,28 @@ function App() {
                 <button
                   type="button"
                   className={`popover-status-btn ${userCustomStatus === 'online' ? 'active' : ''}`}
-                  onClick={() => { setUserCustomStatus('online'); notify('Status set to Online'); }}
+                  onClick={() => updateMyStatus('online', 'Online')}
                 >
                   <span className="presence online" style={{ position: 'static' }} /> Online
                 </button>
                 <button
                   type="button"
                   className={`popover-status-btn ${userCustomStatus === 'idle' ? 'active' : ''}`}
-                  onClick={() => { setUserCustomStatus('idle'); notify('Status set to Idle'); }}
+                  onClick={() => updateMyStatus('idle', 'Idle')}
                 >
                   <span className="presence idle" style={{ position: 'static' }} /> Idle
                 </button>
                 <button
                   type="button"
                   className={`popover-status-btn ${userCustomStatus === 'dnd' ? 'active' : ''}`}
-                  onClick={() => { setUserCustomStatus('dnd'); notify('Status set to Do Not Disturb'); }}
+                  onClick={() => updateMyStatus('dnd', 'Do Not Disturb')}
                 >
                   <span className="presence dnd" style={{ position: 'static' }} /> DND
                 </button>
                 <button
                   type="button"
                   className={`popover-status-btn ${userCustomStatus === 'offline' ? 'active' : ''}`}
-                  onClick={() => { setUserCustomStatus('offline'); notify('Status set to Invisible'); }}
+                  onClick={() => updateMyStatus('offline', 'Invisible')}
                 >
                   <span className="presence" style={{ position: 'static' }} /> Invisible
                 </button>
@@ -1101,12 +1340,23 @@ function App() {
 
           <div className="profile-card">
             <div className="avatar avatar-orange">
-              {user?.username?.slice(0, 2).toUpperCase() || 'YR'}
-              <span className={`presence ${userCustomStatus === 'offline' ? '' : userCustomStatus === 'idle' ? 'idle' : userCustomStatus === 'dnd' ? 'dnd' : 'online'}`} />
+              {user?.username?.slice(0, 2).toUpperCase() || 'CC'}
+              <span className={`presence ${user ? (userCustomStatus === 'offline' ? '' : userCustomStatus) : ''}`} />
             </div>
             <div className="profile-copy">
-              <strong>{user?.username || 'You'}</strong>
-              <span><i className={`tiny-${userCustomStatus}`} /> {userCustomStatus === 'idle' ? 'Away' : userCustomStatus === 'dnd' ? 'Do Not Disturb' : userCustomStatus === 'offline' ? 'Invisible' : (realtimeStatus === 'connected' ? 'Connected' : 'Offline')}</span>
+              <strong>{user?.username || 'Guest'}</strong>
+              <span>
+                <i className={user ? `tiny-${userCustomStatus}` : 'tiny-offline'} />
+                {!user
+                  ? 'Not signed in'
+                  : userCustomStatus === 'idle'
+                  ? 'Away'
+                  : userCustomStatus === 'dnd'
+                  ? 'Do Not Disturb'
+                  : userCustomStatus === 'offline'
+                  ? 'Invisible'
+                  : (realtimeStatus === 'connected' ? 'Connected' : 'Connecting…')}
+              </span>
             </div>
             <button
               className={`icon-button subtle ${showProfileMenu ? 'pressed' : ''}`}
@@ -1115,6 +1365,9 @@ function App() {
                 if (!user) {
                   setAuthMode('login');
                 } else {
+                  setShowNotifications(false);
+                  setShowHeaderMenu(false);
+                  setShowEmojiPicker(false);
                   setShowProfileMenu(v => !v);
                 }
               }}
@@ -1135,7 +1388,7 @@ function App() {
       />
 
       {/* CHAT PANEL */}
-      {!currentChannel ? (
+      {!user || !currentChannel ? (
         <section className="chat-panel chat-empty-brand-panel">
           <div className="brand-landing-wrapper">
             <div className="brand-landing-card">
@@ -1147,36 +1400,59 @@ function App() {
                 Where real-time conversations, crystal-clear voice, video, and screen sharing come alive.
               </p>
               <div className="brand-landing-divider" />
-              <p className="brand-landing-instruction">
-                {viewMode === 'dms'
-                  ? 'Pick a friend from the registered members on the left to start a direct message.'
-                  : (activeWorkspace
-                      ? `Select a channel from "${activeWorkspace.name}" to start chatting, or add a new channel.`
-                      : 'Select or create a workspace to start connecting.')}
-              </p>
-              <div className="brand-landing-buttons">
-                {viewMode === 'workspace' && activeWorkspace && (
-                  <button className="primary-pill-btn" onClick={createChannel}>
-                    <Icon name="plus" size={15} /> Create Channel
-                  </button>
-                )}
-                {viewMode === 'workspace' && (
-                  <button className="secondary-pill-btn" onClick={createWorkspace}>
-                    <Icon name="plus" size={15} /> New Workspace
-                  </button>
-                )}
-                <button
-                  className="secondary-pill-btn"
-                  onClick={() => setViewMode(viewMode === 'workspace' ? 'dms' : 'workspace')}
-                >
-                  <Icon name="sparkle" size={15} /> {viewMode === 'workspace' ? 'Go to Direct Messages' : 'Go to Workspaces'}
-                </button>
-                {viewMode === 'workspace' && activeWorkspace && (
-                  <button className="secondary-pill-btn" onClick={shareWorkspace}>
-                    <Icon name="more" size={15} /> Share Invite Code
-                  </button>
-                )}
-              </div>
+              {!user ? (
+                <>
+                  <p className="brand-landing-instruction">
+                    Sign in or create an account to create workspaces, send real-time messages, and start voice or video calls.
+                  </p>
+                  <div className="brand-landing-buttons">
+                    <button className="primary-pill-btn" onClick={() => setAuthMode('login')}>
+                      Sign In
+                    </button>
+                    <button className="secondary-pill-btn" onClick={() => setAuthMode('register')}>
+                      <Icon name="plus" size={15} /> Create Account
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="brand-landing-instruction">
+                    {viewMode === 'dms'
+                      ? 'Pick a person from the registered members on the left to start a direct message.'
+                      : (activeWorkspace
+                          ? `Select a channel from "${activeWorkspace.name}" to start chatting, or add a new channel.`
+                          : 'Create a new workspace or join one with an invite code to start connecting.')}
+                  </p>
+                  <div className="brand-landing-buttons">
+                    {viewMode === 'workspace' && activeWorkspace && (
+                      <button className="primary-pill-btn" onClick={createChannel}>
+                        <Icon name="plus" size={15} /> Create Channel
+                      </button>
+                    )}
+                    {viewMode === 'workspace' && (
+                      <button className="secondary-pill-btn" onClick={createWorkspace}>
+                        <Icon name="plus" size={15} /> New Workspace
+                      </button>
+                    )}
+                    {viewMode === 'workspace' && !activeWorkspace && (
+                      <button className="secondary-pill-btn" onClick={joinWorkspace}>
+                        <Icon name="compass" size={15} /> Join with Code
+                      </button>
+                    )}
+                    <button
+                      className="secondary-pill-btn"
+                      onClick={() => setViewMode(viewMode === 'workspace' ? 'dms' : 'workspace')}
+                    >
+                      <Icon name="sparkle" size={15} /> {viewMode === 'workspace' ? 'Go to Direct Messages' : 'Go to Workspaces'}
+                    </button>
+                    {viewMode === 'workspace' && activeWorkspace && (
+                      <button className="secondary-pill-btn" onClick={shareWorkspace}>
+                        <Icon name="more" size={15} /> Share Invite Code
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </section>
@@ -1194,7 +1470,9 @@ function App() {
               </div>
               <p>
                 {viewMode === 'dms' ? (
-                  isTargetOnline ? <><i className="tiny-online" /> Online now</> : 'Offline'
+                  <>
+                    <i className={`tiny-${targetDMStatus}`} /> {getStatusLabel(targetDMStatus)}
+                  </>
                 ) : (
                   realtimeStatus === 'connected' ? <><i className="tiny-online" /> Real-time channel active</> : 'Connecting…'
                 )}
@@ -1250,12 +1528,82 @@ function App() {
             </button>
 
             <span className="header-separator" />
-            <button className={`icon-button ${showDetails ? 'pressed' : ''}`} onClick={() => setShowDetails(!showDetails)} title="Toggle details">
+            <button className={`icon-button ${showDetails ? 'pressed' : ''}`} onClick={() => setShowDetails(!showDetails)} title="Toggle details panel" aria-label="Toggle details panel">
               <Icon name="inbox" />
             </button>
-            <button className="icon-button" onClick={() => notify('ConnectCord v2.0 - Discord Reimagined')} title="About ConnectCord">
-              <Icon name="more" />
-            </button>
+
+            <div className="header-menu-wrap" ref={headerMenuRef}>
+              <button
+                className={`icon-button ${showHeaderMenu ? 'pressed' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowNotifications(false);
+                  setShowProfileMenu(false);
+                  setShowEmojiPicker(false);
+                  setShowHeaderMenu(v => !v);
+                }}
+                title="Channel options"
+                aria-label="Channel options"
+              >
+                <Icon name="more" />
+              </button>
+
+              {showHeaderMenu && (
+                <div className="header-popover-menu" onClick={e => e.stopPropagation()}>
+                  {viewMode === 'workspace' && activeWorkspace && (
+                    <button
+                      type="button"
+                      className="popover-item"
+                      onClick={() => {
+                        setShowHeaderMenu(false);
+                        setShowNewChat(true);
+                      }}
+                    >
+                      <Icon name="plus" size={14} />
+                      <span>Share Workspace Invite</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="popover-item"
+                    onClick={() => {
+                      setShowHeaderMenu(false);
+                      setShowMicModal(true);
+                    }}
+                  >
+                    <Icon name="phone" size={14} />
+                    <span>Microphone & Audio Test</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="popover-item"
+                    onClick={() => {
+                      setShowHeaderMenu(false);
+                      setShowDetails(v => !v);
+                    }}
+                  >
+                    <Icon name="inbox" size={14} />
+                    <span>{showDetails ? 'Hide Details Panel' : 'Show Details Panel'}</span>
+                  </button>
+                  {viewMode === 'workspace' && currentChannel && channelItems.length > 1 && (
+                    <>
+                      <div className="popover-divider" />
+                      <button
+                        type="button"
+                        className="popover-item danger-item"
+                        onClick={() => {
+                          setShowHeaderMenu(false);
+                          deleteChannelById(currentChannel._id, currentChannel.name);
+                        }}
+                      >
+                        <Icon name="trash" size={14} />
+                        <span>Delete #{currentChannel.name}</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </header>
 
@@ -1271,17 +1619,11 @@ function App() {
 
         {/* MESSAGES LIST */}
         <div className="message-area">
-          <div className="day-divider">
-            <span />
-            <p>{new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }).toUpperCase()}</p>
-            <span />
-          </div>
-
           <div className="intro-note">
             <span className="intro-star">✳</span>
             <p>
               <strong>{viewMode === 'dms' ? `Direct Conversation with @${activeDMUser?.username || 'User'}` : `Welcome to #${activeChannel}`}</strong>
-              {' '}This is where good conversations happen. End-to-end real-time communication.
+              {' '}Real-time messaging, attachments, reactions, voice & video.
             </p>
           </div>
 
@@ -1290,74 +1632,91 @@ function App() {
             <p className="empty-state">No messages yet. Send a message or photo below to start the conversation.</p>
           )}
 
-          {messages.map(msg => (
-            <article key={msg.id} className={`message ${msg.mine ? 'mine' : ''}`}>
-              <div className={`avatar message-avatar ${msg.color}`}>{msg.initials}</div>
-              <div className="message-content">
-                <div className="message-meta">
-                  <strong>{msg.author}</strong>
-                  <time>{msg.time}</time>
-                  {msg.mine && <span className="edited-mark">✓✓</span>}
-                </div>
+          {messages.map((msg, index) => {
+            const currentDay = msg.createdAt ? new Date(msg.createdAt).toDateString() : '';
+            const prevDay = index > 0 && messages[index - 1].createdAt
+              ? new Date(messages[index - 1].createdAt).toDateString()
+              : '';
+            const showDayDivider = Boolean(currentDay) && currentDay !== prevDay;
 
-                {msg.text && <p>{msg.text}</p>}
-
-                {/* Attachments rendering */}
-                {msg.attachments && msg.attachments.length > 0 && (
-                  <div className="message-attachments">
-                    {msg.attachments.map((att, idx) => {
-                      const isImg = att.contentType?.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/i.test(att.url);
-                      return isImg ? (
-                        <div key={idx} className="attachment-image-card" onClick={() => setLightboxImage(att.url)}>
-                          <img src={att.url} alt={att.filename || 'Attachment'} className="attachment-image" loading="lazy" />
-                          <span className="attachment-zoom-pill">🔍 Click to zoom</span>
-                        </div>
-                      ) : (
-                        <a key={idx} href={att.url} download={att.filename} target="_blank" rel="noreferrer" className="attachment-file-card">
-                          <Icon name="paperclip" size={18} />
-                          <div className="attachment-file-info">
-                            <span className="attachment-file-name">{att.filename || 'Download file'}</span>
-                            <span className="attachment-file-size">{att.size ? `${Math.round(att.size / 1024)} KB` : 'File'}</span>
-                          </div>
-                        </a>
-                      );
-                    })}
+            return (
+              <Fragment key={msg.id}>
+                {showDayDivider && (
+                  <div className="day-divider">
+                    <span />
+                    <p>{formatDayLabel(msg.createdAt)}</p>
+                    <span />
                   </div>
                 )}
+                <article className={`message ${msg.mine ? 'mine' : ''}`}>
+                  <div className={`avatar message-avatar ${msg.color}`}>{msg.initials}</div>
+                  <div className="message-content">
+                    <div className="message-meta">
+                      <strong>{msg.author}</strong>
+                      <time>{msg.time}</time>
+                      {msg.mine && <span className="edited-mark" title="Sent">✓✓</span>}
+                    </div>
 
-                {/* Reactions Row */}
-                <div className="reaction-row">
-                  {msg.reactions?.map((r) => {
-                    const hasReacted = r.users?.some((uid) => String(uid) === String(user?.id));
-                    return (
-                      <button
-                        key={r.emoji}
-                        type="button"
-                        className={`reaction-pill ${hasReacted ? 'reacted' : ''}`}
-                        onClick={() => reactToMessage(msg.id, r.emoji)}
-                        title={hasReacted ? `Remove ${r.emoji}` : `React with ${r.emoji}`}
-                      >
-                        {r.emoji} <span>{r.users?.length || 0}</span>
-                      </button>
-                    );
-                  })}
-                  <div className="reaction-picker-inline">
-                    {['✨', '❤️', '👍', '🔥', '😂'].map((emoji) => (
-                      <button
-                        key={emoji}
-                        type="button"
-                        className="reaction-emoji-btn"
-                        onClick={() => reactToMessage(msg.id, emoji)}
-                        title={`React with ${emoji}`}
-                      >
-                        {emoji}
-                      </button>
-                    ))}
+                    {msg.text && <p>{msg.text}</p>}
+
+                    {/* Attachments rendering */}
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <div className="message-attachments">
+                        {msg.attachments.map((att, idx) => {
+                          const isImg = att.contentType?.startsWith('image/') || /\.(png|jpe?g|gif|webp|svg)$/i.test(att.url);
+                          return isImg ? (
+                            <div key={idx} className="attachment-image-card" onClick={() => setLightboxImage(att.url)}>
+                              <img src={att.url} alt={att.filename || 'Attachment'} className="attachment-image" loading="lazy" />
+                              <span className="attachment-zoom-pill">🔍 Click to zoom</span>
+                            </div>
+                          ) : (
+                            <a key={idx} href={att.url} download={att.filename} target="_blank" rel="noreferrer" className="attachment-file-card">
+                              <Icon name="paperclip" size={18} />
+                              <div className="attachment-file-info">
+                                <span className="attachment-file-name">{att.filename || 'Download file'}</span>
+                                <span className="attachment-file-size">{att.size ? `${Math.round(att.size / 1024)} KB` : 'File'}</span>
+                              </div>
+                            </a>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Reactions Row */}
+                    <div className="reaction-row">
+                      {msg.reactions?.map((r) => {
+                        const hasReacted = r.users?.some((uid) => String(uid) === String(user?.id));
+                        return (
+                          <button
+                            key={r.emoji}
+                            type="button"
+                            className={`reaction-pill ${hasReacted ? 'reacted' : ''}`}
+                            onClick={() => reactToMessage(msg.id, r.emoji)}
+                            title={hasReacted ? `Remove ${r.emoji}` : `React with ${r.emoji}`}
+                          >
+                            {r.emoji} <span>{r.users?.length || 0}</span>
+                          </button>
+                        );
+                      })}
+                      <div className="reaction-picker-inline">
+                        {['✨', '❤️', '👍', '🔥', '😂'].map((emoji) => (
+                          <button
+                            key={emoji}
+                            type="button"
+                            className="reaction-emoji-btn"
+                            onClick={() => reactToMessage(msg.id, emoji)}
+                            title={`React with ${emoji}`}
+                          >
+                            {emoji}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
-            </article>
-          ))}
+                </article>
+              </Fragment>
+            );
+          })}
 
           {typingUsers.length > 0 && (
             <div className="typing-row">
@@ -1413,14 +1772,18 @@ function App() {
             aria-label="Attach file"
             title="Attach photo or document"
           >
-            <Icon name="plus" size={19} />
+            <Icon name="paperclip" size={16} />
           </button>
 
-          <input
+          <textarea
+            ref={composerRef}
+            rows={1}
             value={message}
             onChange={e => {
               const value = e.target.value;
               setMessage(value);
+              e.target.style.height = 'auto';
+              e.target.style.height = `${Math.min(e.target.scrollHeight, 120)}px`;
               const channel = currentChannel;
               const socket = socketRef.current;
               if (channel && socket?.connected) {
@@ -1429,29 +1792,53 @@ function App() {
                 typingTimerRef.current = setTimeout(() => socket.emit('typing:stop', channel._id), 1200);
               }
             }}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                if (message.trim() || pendingAttachment) {
+                  sendMessage(e);
+                }
+              }
+            }}
             placeholder={`Message ${viewMode === 'dms' ? '@' + (activeDMUser?.username || 'user') : '#' + activeChannel}...`}
             aria-label="Write a message"
           />
 
-          <button
-            type="button"
-            className="composer-tool"
-            onClick={() => setMessage(v => v + ' ✨')}
-            aria-label="Add emoji"
-            title="Add emoji"
-          >
-            <Icon name="smile" size={18} />
-          </button>
+          <div className="emoji-picker-wrap" ref={emojiPickerRef}>
+            <button
+              type="button"
+              className={`composer-tool ${showEmojiPicker ? 'active' : ''}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowNotifications(false);
+                setShowProfileMenu(false);
+                setShowHeaderMenu(false);
+                setShowEmojiPicker(v => !v);
+              }}
+              aria-label="Pick emoji"
+              title="Pick emoji"
+            >
+              <Icon name="smile" size={18} />
+            </button>
 
-          <button
-            type="button"
-            className="composer-tool attach-tool"
-            onClick={() => fileInputRef.current?.click()}
-            aria-label="Attach file"
-            title="Attach photo or document"
-          >
-            <Icon name="paperclip" size={18} />
-          </button>
+            {showEmojiPicker && (
+              <div className="emoji-popover" onClick={e => e.stopPropagation()}>
+                {COMPOSER_EMOJIS.map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    className="emoji-popover-btn"
+                    onClick={() => {
+                      setMessage(v => v + emoji);
+                      composerRef.current?.focus();
+                    }}
+                  >
+                    {emoji}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
           <button
             className="send-button"
@@ -1477,7 +1864,7 @@ function App() {
           />
           <aside className="details-panel">
           <div className="details-top">
-            <span>{viewMode === 'dms' ? 'DIRECT PROFILE' : 'THE PEOPLE'}</span>
+            <span>{viewMode === 'dms' ? 'DIRECT MESSAGES' : 'WORKSPACE DETAILS'}</span>
             <button className="icon-button subtle" onClick={() => setShowDetails(false)} aria-label="Close details">×</button>
           </div>
 
@@ -1485,83 +1872,128 @@ function App() {
             <div className="cover-orbit orbit-one" />
             <div className="cover-orbit orbit-two" />
             <div className="cover-star">✳</div>
-            <span className="cover-word">together<span>.</span></span>
-            <span className="cover-caption">A space to make things happen</span>
+            <span className="cover-word">
+              {viewMode === 'dms'
+                ? (activeDMUser ? `@${activeDMUser.username}` : 'Direct')
+                : (activeWorkspace?.name || 'ConnectCord')}
+              <span>.</span>
+            </span>
+            <span className="cover-caption">
+              {viewMode === 'dms'
+                ? (activeDMUser ? getStatusLabel(targetDMStatus) : 'Private 1-on-1 conversations')
+                : (activeWorkspace ? `${channelItems.length} ${channelItems.length === 1 ? 'channel' : 'channels'}` : 'Real-time communication')}
+            </span>
           </div>
 
-          {viewMode === 'dms' && activeDMUser ? (
+          {!user ? (
             <div className="details-about">
               <div className="about-title">
-                <h2>@{activeDMUser.username}</h2>
+                <h2>ConnectCord</h2>
                 <span className="verified-dot">✦</span>
               </div>
-              <p>{isTargetOnline ? 'Currently active on ConnectCord' : 'Offline right now'}</p>
-              <div className="about-stats">
-                <div>
-                  <strong>{isTargetOnline ? 'Online' : 'Away'}</strong>
-                  <span>Status</span>
+              <p>Sign in to view workspace members, online presence, and invite codes.</p>
+              <button className="primary-button" onClick={() => setAuthMode('login')}>
+                Sign in <span>↗</span>
+              </button>
+            </div>
+          ) : viewMode === 'dms' ? (
+            activeDMUser ? (
+              <div className="details-about">
+                <div className="about-title">
+                  <h2>@{activeDMUser.username}</h2>
+                  <span className="verified-dot">✦</span>
                 </div>
-                <div>
-                  <strong>{messages.length}</strong>
-                  <span>Messages</span>
-                </div>
-                <div>
-                  <strong>Direct</strong>
-                  <span>Channel</span>
+                <p>{activeDMUser.email || 'Direct message participant'}</p>
+                <div className="about-stats">
+                  <div>
+                    <strong>{targetDMStatus === 'online' ? 'Online' : targetDMStatus === 'idle' ? 'Away' : targetDMStatus === 'dnd' ? 'DND' : 'Offline'}</strong>
+                    <span>Status</span>
+                  </div>
+                  <div>
+                    <strong>{messages.length}</strong>
+                    <span>Messages</span>
+                  </div>
+                  <div>
+                    <strong>{messagesTodayCount}</strong>
+                    <span>Today</span>
+                  </div>
                 </div>
               </div>
-            </div>
-          ) : (
+            ) : (
+              <div className="details-about">
+                <div className="about-title">
+                  <h2>Direct Messages</h2>
+                  <span className="verified-dot">✦</span>
+                </div>
+                <p>Select any registered member on the left to open a private conversation or start a direct voice or video call.</p>
+                <div className="about-stats">
+                  <div>
+                    <strong>{registeredUsers.length}</strong>
+                    <span>People</span>
+                  </div>
+                  <div>
+                    <strong>{registeredUsers.filter(u => getUserStatus(u.id) !== 'offline').length}</strong>
+                    <span>Online</span>
+                  </div>
+                  <div>
+                    <strong>{workspaces.length}</strong>
+                    <span>Spaces</span>
+                  </div>
+                </div>
+              </div>
+            )
+          ) : activeWorkspace ? (
             <>
               <div className="details-about">
                 <div className="about-title">
-                  <h2>{activeWorkspace?.name || 'Design Collective'}</h2>
+                  <h2>{activeWorkspace.name}</h2>
                   <span className="verified-dot">✦</span>
                 </div>
-                <p>{activeWorkspace?.description || 'A cozy corner for curious minds, pixel pushers, and people who care about the details.'}</p>
+                <p>{activeWorkspace.description || 'Real-time workspace for messaging, voice, video, and screen sharing.'}</p>
                 <div className="about-stats">
-                  <div><strong>{activeWorkspace ? (workspaceMembers.length || 1) : 24}</strong><span>members</span></div>
-                  <div><strong>{activeWorkspace ? (workspaceMembers.filter(m => onlineUserIds.has(String(m._id)) || String(m._id) === String(user?.id)).length || 1) : '08'}</strong><span>online now</span></div>
-                  <div><strong>{activeWorkspace ? messages.length : 142}</strong><span>messages today</span></div>
+                  <div><strong>{workspaceMembers.length || 1}</strong><span>members</span></div>
+                  <div><strong>{workspaceMembers.filter(m => getUserStatus(m._id) !== 'offline').length}</strong><span>online now</span></div>
+                  <div><strong>{messagesTodayCount}</strong><span>today</span></div>
                 </div>
               </div>
 
               <div className="members-section">
                 <div className="member-head">
-                  <h3>{activeWorkspace ? 'Workspace Members' : 'Here right now'}</h3>
-                  <span>{activeWorkspace ? (workspaceMembers.length || 1) : '08'}</span>
+                  <h3>Workspace Members</h3>
+                  <span>{workspaceMembers.length || 1}</span>
                 </div>
-                {(activeWorkspace && workspaceMembers.length > 0 ? workspaceMembers.map(m => {
-                  const isOnline = onlineUserIds.has(String(m._id)) || String(m._id) === String(user?.id);
+                {workspaceMembers.map(m => {
+                  const status = getUserStatus(m._id);
+                  const isMe = String(m._id) === String(user?.id);
                   const isOwner = String(m._id) === String(activeWorkspace.owner?._id || activeWorkspace.owner);
                   return (
                     <div className="member-row" key={m._id || m.username}>
-                      <span className="avatar avatar-orange">{(m.username || '?').slice(0, 2).toUpperCase()}<i className={`presence ${isOnline ? 'online' : ''}`} /></span>
-                      <span className="member-copy">
-                        <strong>{m.username}</strong>
-                        <small>{isOwner ? 'Workspace Owner' : (isOnline ? 'Online now' : 'Offline')}</small>
+                      <span className="avatar avatar-orange">
+                        {(m.username || '?').slice(0, 2).toUpperCase()}
+                        <i className={`presence ${status === 'offline' ? '' : status}`} />
                       </span>
-                      <button
-                        className="member-more"
-                        onClick={() => {
-                          setViewMode('dms');
-                          setActiveDMUser({ id: m._id, username: m.username, email: m.email });
-                        }}
-                        title={`Send direct message to ${m.username}`}
-                      >
-                        <Icon name="send" size={14} />
-                      </button>
+                      <span className="member-copy">
+                        <strong>{m.username}{isMe ? ' (You)' : ''}</strong>
+                        <small>{isOwner ? 'Workspace Owner' : getStatusLabel(status)}</small>
+                      </span>
+                      {!isMe && (
+                        <button
+                          className="member-more"
+                          onClick={() => {
+                            setViewMode('dms');
+                            setActiveDMUser({ id: m._id, username: m.username, email: m.email });
+                          }}
+                          title={`Send direct message to ${m.username}`}
+                        >
+                          <Icon name="send" size={14} />
+                        </button>
+                      )}
                     </div>
                   );
-                }) : [{ n: 'Maya Patel', r: 'Design lead', i: 'MP', c: 'peach', s: 'online' }, { n: 'Jordan Lee', r: 'Product design', i: 'JL', c: 'violet', s: 'online' }].map(m => (
-                  <div className="member-row" key={m.i}>
-                    <span className={`avatar ${m.c}`}>{m.i}<i className={`presence ${m.s}`} /></span>
-                    <span className="member-copy"><strong>{m.n}</strong><small>{m.r}</small></span>
-                  </div>
-                )))}
+                })}
               </div>
 
-              {viewMode === 'workspace' && activeWorkspace && String(activeWorkspace.owner?._id || activeWorkspace.owner) === String(user?.id) && (
+              {String(activeWorkspace.owner?._id || activeWorkspace.owner) === String(user?.id) && (
                 <div className="workspace-danger-section">
                   <div className="danger-heading">
                     <span>WORKSPACE OWNER CONTROLS</span>
@@ -1577,17 +2009,131 @@ function App() {
                 </div>
               )}
             </>
+          ) : (
+            <div className="details-about">
+              <div className="about-title">
+                <h2>No Workspace Selected</h2>
+                <span className="verified-dot">✦</span>
+              </div>
+              <p>Create a workspace or join an existing one with an invite code to collaborate with others.</p>
+              <button className="primary-button" onClick={createWorkspace}>
+                Create workspace <span>+</span>
+              </button>
+              <button className="secondary-button" onClick={joinWorkspace}>
+                Join with invite code <span>↗</span>
+              </button>
+            </div>
           )}
 
           <div className="details-footer">
             <span className="footer-asterisk">✳</span>
-            <span>Made for the moments<br />that bring us closer.</span>
-            <button onClick={() => notify(activeWorkspace?.inviteCode ? `Invite code: ${activeWorkspace.inviteCode}` : 'ConnectCord v2.0')} aria-label="Settings" title="Workspace info">
+            <span>ConnectCord<br />Real-time communication</span>
+            <button
+              onClick={() => {
+                if (!user) setAuthMode('login');
+                else if (viewMode === 'workspace' && activeWorkspace) setShowNewChat(true);
+                else setShowAccountModal(true);
+              }}
+              aria-label={viewMode === 'workspace' && activeWorkspace ? 'Workspace invite code' : 'Account details'}
+              title={viewMode === 'workspace' && activeWorkspace ? 'Workspace invite code' : 'Account details'}
+            >
               <Icon name="settings" size={17} />
             </button>
           </div>
         </aside>
       </>
+      )}
+
+      {/* CREATE WORKSPACE / JOIN WORKSPACE / CREATE CHANNEL MODAL */}
+      {actionModal && (
+        <div className="modal-backdrop" onClick={() => setActionModal(null)}>
+          <section className="modal-card auth-card" onClick={e => e.stopPropagation()}>
+            <button className="modal-close" onClick={() => setActionModal(null)}>×</button>
+            <span className="modal-kicker">
+              {actionModal === 'create-workspace'
+                ? 'NEW WORKSPACE'
+                : actionModal === 'join-workspace'
+                ? 'JOIN WORKSPACE'
+                : `NEW CHANNEL IN ${activeWorkspace?.name?.toUpperCase() || 'WORKSPACE'}`}
+            </span>
+            <h2>
+              {actionModal === 'create-workspace'
+                ? 'Create a workspace'
+                : actionModal === 'join-workspace'
+                ? 'Join with invite code'
+                : 'Create a channel'}
+            </h2>
+            <p>
+              {actionModal === 'create-workspace'
+                ? 'Give your workspace a name and an optional short description.'
+                : actionModal === 'join-workspace'
+                ? 'Paste the 8-character invite code shared by a workspace member.'
+                : 'Channel names use lowercase letters, numbers, and hyphens.'}
+            </p>
+            <form onSubmit={submitActionModal}>
+              {actionModal === 'create-workspace' && (
+                <>
+                  <label>
+                    Workspace name
+                    <input
+                      autoFocus
+                      required
+                      maxLength={60}
+                      value={actionForm.name}
+                      onChange={e => setActionForm(f => ({ ...f, name: e.target.value }))}
+                      placeholder="e.g. Engineering Team"
+                    />
+                  </label>
+                  <label>
+                    Description (optional)
+                    <input
+                      maxLength={200}
+                      value={actionForm.description}
+                      onChange={e => setActionForm(f => ({ ...f, description: e.target.value }))}
+                      placeholder="What is this space for?"
+                    />
+                  </label>
+                </>
+              )}
+              {actionModal === 'join-workspace' && (
+                <label>
+                  Invite code
+                  <input
+                    autoFocus
+                    required
+                    value={actionForm.inviteCode}
+                    onChange={e => setActionForm(f => ({ ...f, inviteCode: e.target.value.toUpperCase() }))}
+                    placeholder="e.g. A1B2C3D4"
+                    style={{ letterSpacing: '2px', fontFamily: 'var(--mono)' }}
+                  />
+                </label>
+              )}
+              {actionModal === 'create-channel' && (
+                <label>
+                  Channel name
+                  <input
+                    autoFocus
+                    required
+                    maxLength={50}
+                    value={actionForm.name}
+                    onChange={e => setActionForm(f => ({ ...f, name: e.target.value }))}
+                    placeholder="e.g. design-review"
+                  />
+                </label>
+              )}
+              <button className="primary-button" disabled={actionBusy}>
+                {actionBusy
+                  ? 'Please wait…'
+                  : actionModal === 'create-workspace'
+                  ? 'Create workspace'
+                  : actionModal === 'join-workspace'
+                  ? 'Join workspace'
+                  : 'Create channel'}
+                <span>↗</span>
+              </button>
+            </form>
+          </section>
+        </div>
       )}
 
       {/* NEW CHAT / INVITE MODAL */}
@@ -1599,8 +2145,8 @@ function App() {
             <h2>{user ? (activeWorkspace ? `Invite to ${activeWorkspace.name}` : 'Create a workspace') : 'Start something good.'}</h2>
             <p>{user ? (activeWorkspace ? `Share this invite code with friends so they can join ${activeWorkspace.name} and chat or jump on voice with you:` : 'Create or select a workspace to get an invite code.') : 'Sign in or create an account to make your own space and bring your people together.'}</p>
             {user && activeWorkspace?.inviteCode && (
-              <div style={{ background: 'rgba(255, 140, 50, 0.12)', border: '1px solid rgba(255, 140, 50, 0.3)', padding: '12px 16px', borderRadius: '10px', margin: '14px 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <code style={{ fontSize: '18px', fontWeight: 'bold', letterSpacing: '2px', color: '#ff9a44' }}>{activeWorkspace.inviteCode}</code>
+              <div style={{ background: 'rgba(61, 245, 166, 0.1)', border: '1px solid rgba(61, 245, 166, 0.28)', padding: '12px 16px', borderRadius: '10px', margin: '14px 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <code style={{ fontSize: '18px', fontWeight: 'bold', letterSpacing: '2px', color: '#3DF5A6' }}>{activeWorkspace.inviteCode}</code>
                 <button type="button" className="primary-button" style={{ width: 'auto', padding: '6px 14px', fontSize: '13px' }} onClick={() => { navigator.clipboard?.writeText(activeWorkspace.inviteCode); notify('Invite code copied!'); setShowNewChat(false); }}>Copy <span>📋</span></button>
               </div>
             )}

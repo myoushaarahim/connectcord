@@ -276,7 +276,7 @@ function ParticipantCard({
 
   const showVideo = isLocal
     ? Boolean(videoTrack)
-    : (hasRemoteTrack || hasVideoSignaled || (stream && stream.getVideoTracks().length > 0));
+    : (hasRemoteTrack || hasVideoSignaled);
 
   // Reliably assign stream without re-creating MediaStream or re-attaching on unchanged renders
   useEffect(() => {
@@ -424,6 +424,12 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
   const localAudioRef = useRef(null);
   const localStreamRef = useRef(null);
   const localVideoTrackRef = useRef(null);
+  const isScreenSharingRef = useRef(false);
+  const prevInitialModeRef = useRef(initialMode);
+
+  useEffect(() => {
+    isScreenSharingRef.current = isScreenSharing;
+  }, [isScreenSharing]);
 
   // Close fullscreen on Escape key
   useEffect(() => {
@@ -436,13 +442,21 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [fullscreenData]);
 
-  // If fullscreen participant stops video, close fullscreen
+  // If fullscreen participant stops video or leaves, close fullscreen
   useEffect(() => {
     if (!fullscreenData) return;
-    if (fullscreenData.isLocal && !localVideoTrack) {
-      setFullscreenData(null);
+    if (fullscreenData.isLocal) {
+      if (!localVideoTrack) setFullscreenData(null);
+      return;
     }
-  }, [localVideoTrack, fullscreenData]);
+    if (fullscreenData.peerId) {
+      const peer = remoteParticipants.find((p) => p.peerId === fullscreenData.peerId);
+      const hasLive = peer?.stream?.getVideoTracks()?.some((t) => t.readyState === "live" && !t.muted);
+      if (!peer || (!peer.hasVideoSignaled && !hasLive)) {
+        setFullscreenData(null);
+      }
+    }
+  }, [localVideoTrack, remoteParticipants, fullscreenData]);
 
   // Each participant gets their own connection and ICE candidate queue.
   const peerConnectionsRef = useRef(new Map());
@@ -699,6 +713,15 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
       updateParticipant(peerId, {
         username: username || "Participant",
       });
+
+      // Re-broadcast current video/screen state so newly joined peers know our orientation
+      if (localVideoTrackRef.current) {
+        socket.emit("voice:video-toggle", {
+          channelId,
+          hasVideo: true,
+          isScreen: isScreenSharingRef.current,
+        });
+      }
     };
 
     const onPeerLeft = ({ peerId }) => {
@@ -1164,6 +1187,18 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
     }
   };
 
+  // Allow switching between voice and video mode from the chat header while already in a call
+  useEffect(() => {
+    if (prevInitialModeRef.current === initialMode) return;
+    prevInitialModeRef.current = initialMode;
+    if (!joinedRef.current) return;
+    if (initialMode === "video" && !isVideoOn && !isScreenSharing) {
+      toggleVideo();
+    } else if (initialMode === "voice" && isVideoOn) {
+      toggleVideo();
+    }
+  }, [initialMode]);
+
   return (
     <section className="voice-call-panel">
       <div className="voice-call-heading">
@@ -1226,8 +1261,9 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
             isScreen={participant.isScreen}
             hasVideoSignaled={participant.hasVideoSignaled}
             onMaximize={
-              participant.stream?.getVideoTracks()?.length > 0 || participant.hasVideoSignaled
+              participant.hasVideoSignaled || participant.stream?.getVideoTracks()?.some((t) => t.readyState === "live" && !t.muted)
                 ? () => setFullscreenData({
+                    peerId: participant.peerId,
                     username: participant.username,
                     stream: participant.stream,
                     videoTrack: null,

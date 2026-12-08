@@ -36,8 +36,10 @@ export const attachSocketServer = (httpServer) => {
     }
   });
 
-  // Track active sockets per user so multiple tabs don't mark someone offline prematurely.
+  // Track active sockets and custom status per user so multiple tabs don't mark someone offline prematurely.
   const activeSocketsByUser = new Map();
+  const userStatusByUser = new Map();
+  const VALID_STATUSES = new Set(["online", "idle", "dnd", "offline"]);
 
   const checkChannelAccess = async (channelId, userId) => {
     if (!mongoose.isValidObjectId(channelId)) return false;
@@ -56,9 +58,32 @@ export const attachSocketServer = (httpServer) => {
     userSockets.add(socket.id);
     activeSocketsByUser.set(userId, userSockets);
 
+    const requestedStatus = socket.handshake.auth?.status;
     if (wasOffline) {
-      socket.broadcast.emit("presence:changed", { userId, status: "online" });
+      const initialStatus = VALID_STATUSES.has(requestedStatus) ? requestedStatus : "online";
+      userStatusByUser.set(userId, initialStatus);
+      if (initialStatus !== "offline") {
+        socket.broadcast.emit("presence:changed", { userId, status: initialStatus });
+      }
     }
+
+    // Send the current snapshot of online users to the newly connected socket.
+    const onlineSnapshot = [];
+    for (const [uid, sockets] of activeSocketsByUser.entries()) {
+      if (sockets.size > 0) {
+        const st = userStatusByUser.get(uid) || "online";
+        if (st !== "offline") {
+          onlineSnapshot.push({ userId: uid, status: st });
+        }
+      }
+    }
+    socket.emit("presence:sync", { users: onlineSnapshot });
+
+    socket.on("presence:update", (status) => {
+      if (!VALID_STATUSES.has(status)) return;
+      userStatusByUser.set(userId, status);
+      io.emit("presence:changed", { userId, status });
+    });
 
     socket.on("typing:start", async (channelId) => {
       try {
@@ -249,6 +274,7 @@ export const attachSocketServer = (httpServer) => {
       sockets.delete(socket.id);
       if (sockets.size === 0) {
         activeSocketsByUser.delete(userId);
+        userStatusByUser.delete(userId);
         socket.broadcast.emit("presence:changed", { userId, status: "offline" });
       }
     });

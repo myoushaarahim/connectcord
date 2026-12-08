@@ -1,10 +1,19 @@
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 function MicrophoneTest() {
   const [isActive, setIsActive] = useState(false);
   const [error, setError] = useState("");
-  const [stream, setStream] = useState(null);
+  const streamRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+      }
+    };
+  }, []);
 
   async function startMicrophone() {
     try {
@@ -16,7 +25,7 @@ function MicrophoneTest() {
           video: false,
         });
 
-      setStream(audioStream);
+      streamRef.current = audioStream;
       setIsActive(true);
     } catch (err) {
       console.error("Microphone error:", err);
@@ -29,33 +38,32 @@ function MicrophoneTest() {
   }
 
   function stopMicrophone() {
-    if (stream) {
-      stream.getTracks().forEach((track) => track.stop());
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
     }
 
-    setStream(null);
     setIsActive(false);
   }
 
   return (
-    <div>
-      <h2>Microphone Test</h2>
-
-      <p>
-        Status: {isActive ? "Microphone active" : "Microphone inactive"}
-      </p>
+    <div className="mic-test-box">
+      <div className="mic-test-status">
+        <span className={`mic-test-dot ${isActive ? "active" : ""}`} />
+        <span>Status: {isActive ? "Microphone active" : "Microphone inactive"}</span>
+      </div>
 
       {!isActive ? (
-        <button onClick={startMicrophone}>
-          Start Microphone
+        <button type="button" className="secondary-button" onClick={startMicrophone}>
+          Start Microphone <span>🎙</span>
         </button>
       ) : (
-        <button onClick={stopMicrophone}>
-          Stop Microphone
+        <button type="button" className="secondary-button mic-stop-btn" onClick={stopMicrophone}>
+          Stop Microphone <span>■</span>
         </button>
       )}
 
-      {error && <p role="alert">{error}</p>}
+      {error && <p className="mic-test-error" role="alert">{error}</p>}
     </div>
   );
 }
