@@ -6,6 +6,10 @@ const messageSchema = new mongoose.Schema(
     channel: { type: mongoose.Schema.Types.ObjectId, ref: "Channel", required: true, index: true },
     author: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     editedAt: { type: Date, default: null },
+    replyTo: { type: mongoose.Schema.Types.ObjectId, ref: "Message", default: null },
+    pinned: { type: Boolean, default: false },
+    pinnedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    pinnedAt: { type: Date, default: null },
     attachments: [
       {
         url: { type: String, required: true },

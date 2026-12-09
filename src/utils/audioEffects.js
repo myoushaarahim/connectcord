@@ -4,9 +4,28 @@
 class SoundEngine {
   constructor() {
     this.ctx = null;
+    try {
+      this.muted = localStorage.getItem('connectcord_mute_chimes') === 'true';
+    } catch {
+      this.muted = false;
+    }
+  }
+
+  setMuted(nextMuted) {
+    this.muted = Boolean(nextMuted);
+    try {
+      localStorage.setItem('connectcord_mute_chimes', String(this.muted));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  isMuted() {
+    return Boolean(this.muted);
   }
 
   getAudioContext() {
+    if (this.muted) return null;
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (AudioCtx) {

@@ -142,6 +142,22 @@ const optimizeSdp = (sdp) => {
   });
 };
 
+const buildIceServers = () => {
+  const servers = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+  ];
+  const turnUrl = import.meta.env.VITE_TURN_URL;
+  if (turnUrl) {
+    servers.push({
+      urls: turnUrl.split(",").map((u) => u.trim()).filter(Boolean),
+      ...(import.meta.env.VITE_TURN_USERNAME ? { username: import.meta.env.VITE_TURN_USERNAME } : {}),
+      ...(import.meta.env.VITE_TURN_CREDENTIAL ? { credential: import.meta.env.VITE_TURN_CREDENTIAL } : {}),
+    });
+  }
+  return servers;
+};
+
 // Web Audio API hook to detect voice activity in real time
 function useAudioActivity(stream, isMuted = false) {
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -462,6 +478,8 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
   const peerConnectionsRef = useRef(new Map());
   const remoteStreamsRef = useRef(new Map());
   const pendingCandidatesRef = useRef(new Map());
+  const makingOfferRef = useRef(new Map());
+  const isMutedRef = useRef(false);
   const joinedRef = useRef(false);
   const startCallRef = useRef(null);
   const hangUpRef = useRef(null);
@@ -502,14 +520,19 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
 
         // Renegotiate with peer if connection is in stable state
         if (pc.signalingState === "stable") {
-          const offer = await pc.createOffer();
-          if (offer.sdp) offer.sdp = optimizeSdp(offer.sdp);
-          await pc.setLocalDescription(offer);
-          socket.emit("voice:offer", {
-            to: peerId,
-            channelId,
-            description: pc.localDescription,
-          });
+          makingOfferRef.current.set(peerId, true);
+          try {
+            const offer = await pc.createOffer();
+            if (offer.sdp) offer.sdp = optimizeSdp(offer.sdp);
+            await pc.setLocalDescription(offer);
+            socket.emit("voice:offer", {
+              to: peerId,
+              channelId,
+              description: pc.localDescription,
+            });
+          } finally {
+            makingOfferRef.current.set(peerId, false);
+          }
         }
       } catch (err) {
         console.warn("Failed to update video track on peer:", peerId, err);
@@ -610,7 +633,7 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
       );
     };
 
-    const createPeerConnection = (peerId, username = "Participant", isInitiator = false) => {
+    const createPeerConnection = (peerId, username = "Participant") => {
       const existing = peerConnectionsRef.current.get(peerId);
 
       if (existing) {
@@ -619,9 +642,7 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
       }
 
       const pc = new RTCPeerConnection({
-        iceServers: [
-          { urls: "stun:stun.l.google.com:19302" },
-        ],
+        iceServers: buildIceServers(),
       });
 
       peerConnectionsRef.current.set(peerId, pc);
@@ -714,12 +735,18 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
         username: username || "Participant",
       });
 
-      // Re-broadcast current video/screen state so newly joined peers know our orientation
+      // Re-broadcast current video/screen/mute state so newly joined peers know our state
       if (localVideoTrackRef.current) {
         socket.emit("voice:video-toggle", {
           channelId,
           hasVideo: true,
           isScreen: isScreenSharingRef.current,
+        });
+      }
+      if (isMutedRef.current) {
+        socket.emit("voice:mute-toggle", {
+          channelId,
+          isMuted: true,
         });
       }
     };
@@ -757,9 +784,23 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
           false
         );
 
-        await pc.setRemoteDescription(
-          new RTCSessionDescription(description)
-        );
+        const isPolite = String(socket.id || "") < String(from);
+        const offerCollision =
+          makingOfferRef.current.get(from) || pc.signalingState !== "stable";
+
+        if (offerCollision) {
+          if (!isPolite) {
+            return;
+          }
+          await Promise.all([
+            pc.setLocalDescription({ type: "rollback" }).catch(() => {}),
+            pc.setRemoteDescription(new RTCSessionDescription(description)),
+          ]);
+        } else {
+          await pc.setRemoteDescription(
+            new RTCSessionDescription(description)
+          );
+        }
 
         await addPendingCandidates(from, pc);
         syncPeerMedia(from, username);
@@ -824,12 +865,17 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
       updateParticipant(peerId, { hasVideoSignaled: Boolean(hasVideo), isScreen: Boolean(isScreen) });
     };
 
+    const onMuteToggle = ({ peerId, isMuted: peerMuted }) => {
+      updateParticipant(peerId, { isMuted: Boolean(peerMuted) });
+    };
+
     socket.on("voice:peer-joined", onPeerJoined);
     socket.on("voice:peer-left", onPeerLeft);
     socket.on("voice:offer", onOffer);
     socket.on("voice:answer", onAnswer);
     socket.on("voice:ice-candidate", onIceCandidate);
     socket.on("voice:video-toggle", onVideoToggle);
+    socket.on("voice:mute-toggle", onMuteToggle);
 
     startCallRef.current = async (enableVideo = false) => {
       if (joinedRef.current) return;
@@ -936,17 +982,28 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
                 true
               );
 
-              const offer = await pc.createOffer();
-              if (offer.sdp) {
-                offer.sdp = optimizeSdp(offer.sdp);
-              }
-              await pc.setLocalDescription(offer);
-
-              socket.emit("voice:offer", {
-                to: peer.peerId,
-                channelId,
-                description: pc.localDescription,
+              updateParticipant(peer.peerId, {
+                isMuted: Boolean(peer.isMuted),
+                hasVideoSignaled: Boolean(peer.hasVideo),
+                isScreen: Boolean(peer.isScreen),
               });
+
+              makingOfferRef.current.set(peer.peerId, true);
+              try {
+                const offer = await pc.createOffer();
+                if (offer.sdp) {
+                  offer.sdp = optimizeSdp(offer.sdp);
+                }
+                await pc.setLocalDescription(offer);
+
+                socket.emit("voice:offer", {
+                  to: peer.peerId,
+                  channelId,
+                  description: pc.localDescription,
+                });
+              } finally {
+                makingOfferRef.current.set(peer.peerId, false);
+              }
             } catch (error) {
               console.error(
                 `Could not connect to participant ${peer.peerId}:`,
@@ -1056,6 +1113,7 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
       socket.off("voice:answer", onAnswer);
       socket.off("voice:ice-candidate", onIceCandidate);
       socket.off("voice:video-toggle", onVideoToggle);
+      socket.off("voice:mute-toggle", onMuteToggle);
 
       startCallRef.current = null;
       hangUpRef.current = null;
@@ -1090,6 +1148,8 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
     });
 
     setIsMuted(nextMuted);
+    isMutedRef.current = nextMuted;
+    socket?.emit("voice:mute-toggle", { channelId, isMuted: nextMuted });
     sounds.playMuteSound(nextMuted);
   };
 
@@ -1255,7 +1315,7 @@ export default function VoiceCallTest({ socket, channelId, initialMode = "voice"
             username={participant.username}
             stream={participant.stream}
             isLocal={false}
-            isMuted={false}
+            isMuted={Boolean(participant.isMuted)}
             isDeafened={isDeafened}
             connected={participant.connected}
             isScreen={participant.isScreen}

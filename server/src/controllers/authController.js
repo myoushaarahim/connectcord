@@ -53,6 +53,7 @@ export const registerUser = async (req, res) => {
         id: user._id,
         username: user.username,
         email: user.email,
+        bio: user.bio || "",
       },
     });
   } catch (error) {
@@ -113,6 +114,7 @@ export const loginUser = async (req, res) => {
         id: user._id,
         username: user.username,
         email: user.email,
+        bio: user.bio || "",
       },
     });
   } catch (error) {
@@ -126,7 +128,7 @@ export const loginUser = async (req, res) => {
 
 export const getCurrentUser = async (req, res) => {
   try {
-    const user = await User.findById(req.userId).select("username email createdAt");
+    const user = await User.findById(req.userId).select("username email bio createdAt");
 
     if (!user) {
       return res.status(404).json({ message: "User not found" });
@@ -137,6 +139,7 @@ export const getCurrentUser = async (req, res) => {
         id: user._id,
         username: user.username,
         email: user.email,
+        bio: user.bio || "",
         createdAt: user.createdAt,
       },
     });
@@ -149,7 +152,7 @@ export const getCurrentUser = async (req, res) => {
 export const listUsers = async (req, res) => {
   try {
     const users = await User.find({ _id: { $ne: req.userId } })
-      .select("username email createdAt")
+      .select("username email bio createdAt")
       .sort({ username: 1 })
       .lean();
 
@@ -158,11 +161,47 @@ export const listUsers = async (req, res) => {
         id: u._id,
         username: u.username,
         email: u.email,
+        bio: u.bio || "",
         createdAt: u.createdAt,
       })),
     });
   } catch (error) {
     console.error("listUsers error:", error);
     return res.status(500).json({ message: "Could not fetch users" });
+  }
+};
+
+export const updateProfile = async (req, res) => {
+  try {
+    const user = await User.findById(req.userId);
+    if (!user) return res.status(404).json({ message: "User not found" });
+
+    if (typeof req.body.username === "string") {
+      const trimmed = req.body.username.trim();
+      if (trimmed.length < 2 || trimmed.length > 32) {
+        return res.status(400).json({ message: "Username must be between 2 and 32 characters" });
+      }
+      user.username = trimmed;
+    }
+
+    if (typeof req.body.bio === "string") {
+      user.bio = req.body.bio.trim().slice(0, 160);
+    }
+
+    await user.save();
+
+    return res.json({
+      message: "Profile updated",
+      user: {
+        id: user._id,
+        username: user.username,
+        email: user.email,
+        bio: user.bio || "",
+        createdAt: user.createdAt,
+      },
+    });
+  } catch (error) {
+    console.error("updateProfile error:", error);
+    return res.status(500).json({ message: "Could not update profile" });
   }
 };
